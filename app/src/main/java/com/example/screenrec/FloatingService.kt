@@ -9,14 +9,19 @@ import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.LayerDrawable
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.Toast
 import kotlin.math.abs
 
 /**
@@ -32,6 +37,7 @@ class FloatingService : Service() {
         const val CLOSE = "close"
         const val SHOW_PANEL = "show_panel"
         const val HIDE_PANEL = "hide_panel"
+        const val SHOW_HOTSPOT = "show_hotspot"
         private const val CH = "float_channel"
         private const val NID = 2
 
@@ -45,6 +51,7 @@ class FloatingService : Service() {
     private lateinit var wm: WindowManager
     private var btn: View? = null
     private var panel: View? = null
+    private var hotspot: View? = null
     private val prefs by lazy { getSharedPreferences("rec", Context.MODE_PRIVATE) }
 
     override fun onBind(i: Intent?): IBinder? = null
@@ -58,24 +65,42 @@ class FloatingService : Service() {
         when (i?.action) {
             SHOW -> { goForeground(); show() }
             HIDE -> hide()
-            SHOW_PANEL -> { goForeground(); hide(); showPanel() }
+            SHOW_PANEL -> { goForeground(); hide(); hideHotspot(); showPanel() }
+            SHOW_HOTSPOT -> { goForeground(); showHotspot() }
             HIDE_PANEL -> {
                 hidePanel()
-                if (!prefs.getBoolean("floating", false)) { stopForeground(STOP_FOREGROUND_REMOVE); stopSelf() }
+                if (RecorderService.active) showHotspot() else hideHotspot()
+                if (!prefs.getBoolean("floating", false) && !RecorderService.active) {
+                    stopForeground(STOP_FOREGROUND_REMOVE); stopSelf()
+                }
             }
-            CLOSE -> { hide(); hidePanel(); stopForeground(STOP_FOREGROUND_REMOVE); stopSelf() }
+            CLOSE -> closeFloating()
         }
         return START_NOT_STICKY
     }
 
+    private fun closeFloating() {
+        prefs.edit().putBoolean("floating", false).apply() // recording shesh holeo ar ferot ashbe na
+        hide(); hidePanel(); hideHotspot()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    @Suppress("DEPRECATION")
     private fun goForeground() {
         try {
             val nm = getSystemService(NotificationManager::class.java)
-            nm.createNotificationChannel(NotificationChannel(CH, "Floating button", NotificationManager.IMPORTANCE_MIN))
-            val n = Notification.Builder(this, CH)
+            nm.createNotificationChannel(NotificationChannel("float_channel2", "Floating button", NotificationManager.IMPORTANCE_LOW))
+            val close = PendingIntent.getService(
+                this, 10, Intent(this, FloatingService::class.java).setAction(CLOSE),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            val n = Notification.Builder(this, "float_channel2")
                 .setSmallIcon(android.R.drawable.presence_video_online)
                 .setContentTitle("Floating record button chalu ache")
+                .setContentText("Bondho korte \"Close button\" chapo, ba button-e long-press koro")
                 .setOngoing(true)
+                .addAction(android.R.drawable.ic_delete, "Close button", close)
                 .build()
             if (Build.VERSION.SDK_INT >= 34)
                 startForeground(NID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
@@ -108,26 +133,40 @@ class FloatingService : Service() {
         layoutParams = LinearLayout.LayoutParams(size, size).apply { setMargins(dp(4), dp(4), dp(4), dp(4)) }
     }
 
-    /** Drag korle move kore, shudhu tap korle onClick chole */
-    private fun makeDraggable(target: View, root: View, lp: WindowManager.LayoutParams, onClick: (() -> Unit)?) {
-        var downX = 0f; var downY = 0f; var sx = 0; var sy = 0; var moved = false
+    /** Drag = move, tap = onClick, long-press (0.7s) = onLong */
+    private fun makeDraggable(
+        target: View, root: View, lp: WindowManager.LayoutParams,
+        onLong: (() -> Unit)? = null, onClick: (() -> Unit)?
+    ) {
+        val h = Handler(Looper.getMainLooper())
+        var downX = 0f; var downY = 0f; var sx = 0; var sy = 0; var moved = false; var longFired = false
+        val longRun = Runnable {
+            if (!moved) {
+                longFired = true
+                target.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                onLong?.invoke()
+            }
+        }
         target.setOnTouchListener { _, e ->
             when (e.action) {
                 MotionEvent.ACTION_DOWN -> {
-                    downX = e.rawX; downY = e.rawY; sx = lp.x; sy = lp.y; moved = false; true
+                    downX = e.rawX; downY = e.rawY; sx = lp.x; sy = lp.y; moved = false; longFired = false
+                    if (onLong != null) h.postDelayed(longRun, 700)
+                    true
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = e.rawX - downX; val dy = e.rawY - downY
-                    if (abs(dx) > 12 || abs(dy) > 12) moved = true
+                    if (abs(dx) > 12 || abs(dy) > 12) { moved = true; h.removeCallbacks(longRun) }
                     if (moved) {
                         lp.x = sx + dx.toInt(); lp.y = sy + dy.toInt()
                         try { wm.updateViewLayout(root, lp) } catch (_: Exception) {}
                     }
                     true
                 }
-                MotionEvent.ACTION_UP -> {
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    h.removeCallbacks(longRun)
                     if (moved) prefs.edit().putInt("fx", lp.x).putInt("fy", lp.y).apply()
-                    else onClick?.invoke()
+                    else if (!longFired && e.action == MotionEvent.ACTION_UP) onClick?.invoke()
                     true
                 }
                 else -> false
@@ -145,9 +184,13 @@ class FloatingService : Service() {
 
         val v = ImageView(this).apply { setImageDrawable(bg); scaleType = ImageView.ScaleType.FIT_XY }
         val lp = newParams(dp(52), dp(52))
-        makeDraggable(v, v, lp) {
+        makeDraggable(v, v, lp, onLong = {
+            Toast.makeText(this, "Floating button bondho. App theke abar on korte parbe.", Toast.LENGTH_LONG).show()
+            closeFloating()
+        }) {
             hide() // tap korar sathe sathe lukiye jay
-            startActivity(Intent(this, CaptureActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            startActivity(Intent(this, CaptureActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION))
         }
         wm.addView(v, lp)
         btn = v
@@ -194,7 +237,7 @@ class FloatingService : Service() {
         makeDraggable(stop, root, lp) {
             startService(Intent(this, RecorderService::class.java).setAction(RecorderService.ACTION_STOP))
         }
-        makeDraggable(root, root, lp, null)
+        makeDraggable(root, root, lp, onClick = null)
         wm.addView(root, lp)
         panel = root
     }
@@ -204,5 +247,31 @@ class FloatingService : Service() {
         panel = null
     }
 
-    override fun onDestroy() { hide(); hidePanel(); super.onDestroy() }
+    // ---------------- Invisible hotspot: recording cholar shomoy ---------------
+    // Kichui ankai hoy na, tai video-te ashe na. Button-er jaygatei thake; duibar tap korle pause.
+    private fun showHotspot() {
+        if (hotspot != null || !Settings.canDrawOverlays(this) || !prefs.getBoolean("hs", true)) return
+        val v = View(this)
+        val lp = newParams(dp(52), dp(52))
+        var lastUp = 0L
+        v.setOnTouchListener { _, e ->
+            if (e.action == MotionEvent.ACTION_UP) {
+                val now = SystemClock.uptimeMillis()
+                if (now - lastUp < 450) {
+                    lastUp = 0
+                    startService(Intent(this, RecorderService::class.java).setAction(RecorderService.ACTION_TOGGLE))
+                } else lastUp = now
+            }
+            true
+        }
+        wm.addView(v, lp)
+        hotspot = v
+    }
+
+    private fun hideHotspot() {
+        hotspot?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+        hotspot = null
+    }
+
+    override fun onDestroy() { hide(); hidePanel(); hideHotspot(); super.onDestroy() }
 }
