@@ -59,7 +59,7 @@ class MainActivity : Activity() {
         }
         sw.setOnCheckedChangeListener(swListener)
         root.addView(sw)
-        root.addView(note("Button bondho korte: switch off, ba notification-e "Close button", ba button-e long-press. Recording-e lukiye jay. Jekhane rakhbe, recording-er shomoy sheikhane ekta " +
+        root.addView(note("Button bondho korte: switch off, ba notification-e Close button, ba button-e long-press. Recording-e lukiye jay. Jekhane rakhbe, recording-er shomoy sheikhane ekta " +
             "invisible spot thake (video-te ashe na)."))
 
         // ---- pause triggers ----
